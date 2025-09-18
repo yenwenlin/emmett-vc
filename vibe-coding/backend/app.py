@@ -8,9 +8,29 @@ from typing import Dict, Any
 import os
 import json
 from email_utils import send_email
+from ai_processor import DocumentProcessor, KnowledgeBase
+import hashlib
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 CORS(app)  # 允許跨域請求
+
+# 初始化AI處理器和知識庫
+doc_processor = DocumentProcessor()
+knowledge_base = KnowledgeBase("knowledge_base")
+
+# 配置文件上傳
+UPLOAD_FOLDER = 'uploads'
+ALLOWED_EXTENSIONS = {'txt', 'pdf', 'docx', 'doc'}
+MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB
+
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.config['MAX_CONTENT_LENGTH'] = MAX_CONTENT_LENGTH
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 # 資料庫初始化
 def init_db():
@@ -34,6 +54,49 @@ def init_db():
             plan_imported BOOLEAN DEFAULT FALSE
         )
     ''')
+    
+    # 創建文件管理表
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT UNIQUE NOT NULL,
+            title TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            file_type TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            file_hash TEXT NOT NULL,
+            content TEXT,
+            summary TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            user_email TEXT,
+            processing_status TEXT DEFAULT 'pending'
+        )
+    ''')
+    
+    # 創建FAQ表
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS document_faqs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT NOT NULL,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (doc_id) REFERENCES documents (doc_id)
+        )
+    ''')
+    
+    # 創建知識庫搜索日誌表
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS search_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query TEXT NOT NULL,
+            results_count INTEGER,
+            user_ip TEXT,
+            search_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
     conn.commit()
     conn.close()
 
@@ -639,6 +702,469 @@ def get_import_status():
                     'not_imported': import_stats[1] or 0
                 }
             }
+        })
+        
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+# AI文件處理相關API端點
+
+@app.route('/api/documents/upload', methods=['POST'])
+def upload_document():
+    """上傳文件並處理"""
+    try:
+        if 'file' not in request.files:
+            return jsonify({
+                'success': False,
+                'error': '沒有選擇文件'
+            }), 400
+        
+        file = request.files['file']
+        user_email = request.form.get('user_email', '')
+        
+        if file.filename == '':
+            return jsonify({
+                'success': False,
+                'error': '沒有選擇文件'
+            }), 400
+        
+        if not allowed_file(file.filename):
+            return jsonify({
+                'success': False,
+                'error': f'不支援的文件格式。支援格式: {", ".join(ALLOWED_EXTENSIONS)}'
+            }), 400
+        
+        # 讀取文件內容
+        file_content = file.read()
+        file_size = len(file_content)
+        file_hash = hashlib.md5(file_content).hexdigest()
+        
+        # 檢查文件是否已存在
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        cursor.execute('SELECT doc_id FROM documents WHERE file_hash = ?', (file_hash,))
+        existing = cursor.fetchone()
+        
+        if existing:
+            conn.close()
+            return jsonify({
+                'success': False,
+                'error': '此文件已經上傳過了',
+                'doc_id': existing[0]
+            }), 400
+        
+        # 生成文檔ID
+        doc_id = hashlib.md5(f"{file.filename}{file_hash}{datetime.datetime.now()}".encode()).hexdigest()
+        
+        # 提取文字內容
+        try:
+            text_content = doc_processor.extract_text_from_file(file_content, file.filename)
+        except Exception as e:
+            conn.close()
+            return jsonify({
+                'success': False,
+                'error': f'文件處理失敗: {str(e)}'
+            }), 400
+        
+        # 保存文檔記錄
+        cursor.execute('''
+            INSERT INTO documents 
+            (doc_id, title, filename, file_type, file_size, file_hash, content, user_email, processing_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            doc_id,
+            os.path.splitext(file.filename)[0],
+            secure_filename(file.filename),
+            file.filename.rsplit('.', 1)[1].lower(),
+            file_size,
+            file_hash,
+            text_content,
+            user_email,
+            'processing'
+        ))
+        
+        conn.commit()
+        conn.close()
+        
+        # 異步處理摘要和FAQ（這裡同步處理，實際項目中可以考慮使用任務隊列）
+        try:
+            # 生成摘要
+            summary_result = doc_processor.generate_summary(text_content)
+            summary = summary_result['summary']
+            key_points = summary_result['key_points']
+            
+            # 生成FAQ
+            faq_list = doc_processor.generate_faq(text_content)
+            
+            # 更新數據庫
+            conn = sqlite3.connect('waitlist.db')
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                UPDATE documents 
+                SET summary = ?, processing_status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE doc_id = ?
+            ''', (summary, 'completed', doc_id))
+            
+            # 保存FAQ
+            for faq in faq_list:
+                cursor.execute('''
+                    INSERT INTO document_faqs (doc_id, question, answer)
+                    VALUES (?, ?, ?)
+                ''', (doc_id, faq['question'], faq['answer']))
+            
+            conn.commit()
+            conn.close()
+            
+            # 添加到知識庫
+            knowledge_base.add_document(doc_id, os.path.splitext(file.filename)[0], 
+                                      text_content, summary, faq_list)
+            
+            return jsonify({
+                'success': True,
+                'message': '文件上傳和處理成功',
+                'data': {
+                    'doc_id': doc_id,
+                    'title': os.path.splitext(file.filename)[0],
+                    'summary': summary,
+                    'key_points': key_points,
+                    'faq': faq_list,
+                    'processing_status': 'completed'
+                }
+            })
+            
+        except Exception as e:
+            # 更新處理狀態為失敗
+            conn = sqlite3.connect('waitlist.db')
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE documents 
+                SET processing_status = ?
+                WHERE doc_id = ?
+            ''', ('failed', doc_id))
+            conn.commit()
+            conn.close()
+            
+            return jsonify({
+                'success': False,
+                'error': f'AI處理失敗: {str(e)}',
+                'doc_id': doc_id
+            }), 500
+            
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': f'伺服器錯誤: {str(e)}'
+        }), 500
+
+@app.route('/api/documents', methods=['GET'])
+def get_documents():
+    """獲取文檔列表"""
+    try:
+        page = int(request.args.get('page', 1))
+        per_page = int(request.args.get('per_page', 20))
+        offset = (page - 1) * per_page
+        
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        
+        # 獲取總數
+        cursor.execute('SELECT COUNT(*) FROM documents')
+        total = cursor.fetchone()[0]
+        
+        # 獲取文檔列表
+        cursor.execute('''
+            SELECT doc_id, title, filename, file_type, file_size, summary, 
+                   processing_status, created_at, user_email
+            FROM documents 
+            ORDER BY created_at DESC 
+            LIMIT ? OFFSET ?
+        ''', (per_page, offset))
+        
+        documents = []
+        for row in cursor.fetchall():
+            documents.append({
+                'doc_id': row[0],
+                'title': row[1],
+                'filename': row[2],
+                'file_type': row[3],
+                'file_size': row[4],
+                'summary': row[5],
+                'processing_status': row[6],
+                'created_at': row[7],
+                'user_email': row[8]
+            })
+        
+        conn.close()
+        
+        return jsonify({
+            'success': True,
+            'data': {
+                'documents': documents,
+                'pagination': {
+                    'page': page,
+                    'per_page': per_page,
+                    'total': total,
+                    'pages': (total + per_page - 1) // per_page
+                }
+            }
+        })
+        
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/documents/<doc_id>', methods=['GET'])
+def get_document_detail(doc_id):
+    """獲取文檔詳細信息"""
+    try:
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        
+        # 獲取文檔基本信息
+        cursor.execute('''
+            SELECT doc_id, title, filename, file_type, file_size, content, summary, 
+                   processing_status, created_at, updated_at, user_email
+            FROM documents 
+            WHERE doc_id = ?
+        ''', (doc_id,))
+        
+        doc_row = cursor.fetchone()
+        if not doc_row:
+            conn.close()
+            return jsonify({
+                'success': False,
+                'error': '文檔不存在'
+            }), 404
+        
+        # 獲取FAQ
+        cursor.execute('''
+            SELECT question, answer, created_at
+            FROM document_faqs 
+            WHERE doc_id = ?
+            ORDER BY created_at ASC
+        ''', (doc_id,))
+        
+        faq_rows = cursor.fetchall()
+        faqs = [{'question': row[0], 'answer': row[1], 'created_at': row[2]} 
+                for row in faq_rows]
+        
+        conn.close()
+        
+        document = {
+            'doc_id': doc_row[0],
+            'title': doc_row[1],
+            'filename': doc_row[2],
+            'file_type': doc_row[3],
+            'file_size': doc_row[4],
+            'content': doc_row[5],
+            'summary': doc_row[6],
+            'processing_status': doc_row[7],
+            'created_at': doc_row[8],
+            'updated_at': doc_row[9],
+            'user_email': doc_row[10],
+            'faqs': faqs
+        }
+        
+        return jsonify({
+            'success': True,
+            'data': document
+        })
+        
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/knowledge/search', methods=['POST'])
+def search_knowledge():
+    """搜索知識庫"""
+    try:
+        data = request.get_json()
+        query = data.get('query', '').strip()
+        top_k = int(data.get('top_k', 5))
+        
+        if not query:
+            return jsonify({
+                'success': False,
+                'error': '請輸入搜索關鍵字'
+            }), 400
+        
+        # 執行搜索
+        results = knowledge_base.search(query, top_k)
+        
+        # 記錄搜索日誌
+        user_ip = request.remote_addr
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO search_logs (query, results_count, user_ip)
+            VALUES (?, ?, ?)
+        ''', (query, len(results), user_ip))
+        conn.commit()
+        conn.close()
+        
+        return jsonify({
+            'success': True,
+            'data': {
+                'query': query,
+                'results': results,
+                'total_results': len(results)
+            }
+        })
+        
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/knowledge/faq/<doc_id>', methods=['GET'])
+def get_document_faq(doc_id):
+    """獲取文檔FAQ"""
+    try:
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT d.title, f.question, f.answer, f.created_at
+            FROM documents d
+            LEFT JOIN document_faqs f ON d.doc_id = f.doc_id
+            WHERE d.doc_id = ?
+        ''', (doc_id,))
+        
+        rows = cursor.fetchall()
+        if not rows:
+            conn.close()
+            return jsonify({
+                'success': False,
+                'error': '文檔不存在'
+            }), 404
+        
+        title = rows[0][0]
+        faqs = []
+        
+        for row in rows:
+            if row[1]:  # 如果有FAQ
+                faqs.append({
+                    'question': row[1],
+                    'answer': row[2],
+                    'created_at': row[3]
+                })
+        
+        conn.close()
+        
+        return jsonify({
+            'success': True,
+            'data': {
+                'doc_id': doc_id,
+                'title': title,
+                'faqs': faqs
+            }
+        })
+        
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/documents/stats', methods=['GET'])
+def get_document_stats():
+    """獲取文檔統計信息"""
+    try:
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        
+        # 總文檔數
+        cursor.execute('SELECT COUNT(*) FROM documents')
+        total_docs = cursor.fetchone()[0]
+        
+        # 按狀態統計
+        cursor.execute('''
+            SELECT processing_status, COUNT(*) 
+            FROM documents 
+            GROUP BY processing_status
+        ''')
+        status_stats = dict(cursor.fetchall())
+        
+        # 按文件類型統計
+        cursor.execute('''
+            SELECT file_type, COUNT(*) 
+            FROM documents 
+            GROUP BY file_type
+        ''')
+        type_stats = dict(cursor.fetchall())
+        
+        # 今日上傳
+        cursor.execute('''
+            SELECT COUNT(*) 
+            FROM documents 
+            WHERE DATE(created_at) = DATE('now')
+        ''')
+        today_uploads = cursor.fetchone()[0]
+        
+        # 最近搜索統計
+        cursor.execute('''
+            SELECT COUNT(*) 
+            FROM search_logs 
+            WHERE DATE(search_time) = DATE('now')
+        ''')
+        today_searches = cursor.fetchone()[0]
+        
+        conn.close()
+        
+        return jsonify({
+            'success': True,
+            'data': {
+                'total_documents': total_docs,
+                'today_uploads': today_uploads,
+                'today_searches': today_searches,
+                'status_distribution': status_stats,
+                'type_distribution': type_stats
+            }
+        })
+        
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/documents/<doc_id>', methods=['DELETE'])
+def delete_document(doc_id):
+    """刪除文檔"""
+    try:
+        conn = sqlite3.connect('waitlist.db')
+        cursor = conn.cursor()
+        
+        # 檢查文檔是否存在
+        cursor.execute('SELECT doc_id FROM documents WHERE doc_id = ?', (doc_id,))
+        if not cursor.fetchone():
+            conn.close()
+            return jsonify({
+                'success': False,
+                'error': '文檔不存在'
+            }), 404
+        
+        # 刪除FAQ
+        cursor.execute('DELETE FROM document_faqs WHERE doc_id = ?', (doc_id,))
+        
+        # 刪除文檔
+        cursor.execute('DELETE FROM documents WHERE doc_id = ?', (doc_id,))
+        
+        conn.commit()
+        conn.close()
+        
+        return jsonify({
+            'success': True,
+            'message': '文檔已成功刪除'
         })
         
     except Exception as e:
